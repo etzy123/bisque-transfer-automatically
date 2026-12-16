@@ -81,10 +81,11 @@ Lijst:
 ${text}` }],
     }),
   });
-  const j = await r.json();
-  const out = j.content?.[0]?.text ?? "";
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(`Anthropic API fout ${r.status}: ${j.error?.message ?? JSON.stringify(j)}`);
+  const out = j.content?.find((b) => b.type === "text")?.text ?? "";
   const m = out.match(/\[[\s\S]*\]/);
-  if (!m) throw new Error("Kon de lijst niet verwerken: " + out.slice(0, 200));
+  if (!m) throw new Error("Kon de lijst niet verwerken. Antwoord van Claude: " + (out.slice(0, 300) || JSON.stringify(j).slice(0, 300)));
   return JSON.parse(m[0]);
 }
 
