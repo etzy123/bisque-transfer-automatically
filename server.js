@@ -63,46 +63,92 @@ async function shopify(query, variables, key) {
   return j.data;
 }
 
-// Step 1: turn the free text list into structured search specs
-async function parseList(text) {
+// ---------- Claude helper ----------
+async function claude(prompt, maxTokens = 4000) {
   const r = await fetch("https://api.anthropic.com/v1/messages", {
     method: "POST",
     headers: { "x-api-key": ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" },
-    body: JSON.stringify({
-      model: "claude-sonnet-5-5",
-      max_tokens: 4000,
-      messages: [{ role: "user", content:
-`Zet deze aanvullijst voor een golfwinkel om naar JSON. Antwoord met alleen een JSON array, zonder uitleg.
-Per regel (of per bullet) een object:
-{"line": originele tekst, "search": "korte Shopify productzoekopdracht (merk + producttype, Engels)", "colour": "kleur of null (null = alle kleuren)", "size": "maat of null (null = alle maten)", "maxPrice": getal of null, "optional": true als de regel voorwaardelijk is ("if we have", "if possible"), "inShopify": false als het geen verkoopproduct is (stickers, tape, verpakkingsmateriaal)}
-Als een regel meerdere producten noemt (bijv. meerdere ballmarker-kleuren of meerdere merken), maak dan meerdere objecten.
-
-Lijst:
-${text}` }],
-    }),
+    body: JSON.stringify({ model: "claude-sonnet-5-5", max_tokens: maxTokens, messages: [{ role: "user", content: prompt }] }),
   });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(`Anthropic API fout ${r.status}: ${j.error?.message ?? JSON.stringify(j)}`);
   const out = j.content?.find((b) => b.type === "text")?.text ?? "";
   const m = out.match(/\[[\s\S]*\]/);
-  if (!m) throw new Error("Kon de lijst niet verwerken. Antwoord van Claude: " + (out.slice(0, 300) || JSON.stringify(j).slice(0, 300)));
+  if (!m) throw new Error("Kon antwoord van Claude niet lezen: " + (out.slice(0, 300) || JSON.stringify(j).slice(0, 300)));
   return JSON.parse(m[0]);
 }
 
-const SEARCH = `query($q:String!){ products(first:8, query:$q){ nodes{ id title vendor
+// ---------- Catalog cache (title, vendor, type of all active products) ----------
+let catalog = { items: [], loaded: 0 };
+const CATALOG_Q = `query($after:String){ products(first:250, after:$after, query:"status:active"){
+  pageInfo{ hasNextPage endCursor } nodes{ id title vendor productType } } }`;
+async function getCatalog() {
+  if (catalog.items.length && Date.now() - catalog.loaded < 30 * 60 * 1000) return catalog.items;
+  const items = [];
+  let after = null;
+  for (;;) {
+    const d = await shopify(CATALOG_Q, { after });
+    items.push(...d.products.nodes);
+    if (!d.products.pageInfo.hasNextPage) break;
+    after = d.products.pageInfo.endCursor;
+  }
+  catalog = { items, loaded: Date.now() };
+  return items;
+}
+
+// ---------- Step 1: free text to structured specs ----------
+const parseList = (text) => claude(
+`Zet deze aanvullijst voor een golfwinkel (Bisque Golf, Amsterdam) om naar JSON. Antwoord met alleen een JSON array.
+Per product of productgroep een object:
+{"line": originele regel, "words": ["woorden waarvan er minstens een als los woord in de productnaam moet staan, incl. enkelvoud en meervoud, Engels"], "brand": "merk dat in de productnaam of merknaam moet staan, of null", "colour": "specifieke kleur of null (null = alle kleuren)", "size": "specifieke maat of null (null = alle maten)", "maxPrice": getal of null, "optional": true bij voorwaardelijke regels ("if we have", "if possible"), "inShopify": false bij niet-verkoopproducten (stickers, tape, verpakkingsmateriaal), "what": "korte omschrijving van wat precies bedoeld wordt"}
+Regels:
+- "tees" zijn golftees (de pinnetjes), geen t-shirts. "divots" zijn pitchmarkeerders/divot tools. "shield divot" is een divot tool met schild-logo.
+- Noemt een regel meerdere merken, kleuren-combinaties of productsoorten, maak dan meerdere objecten (bijv. Eastside en Manors polos apart, ballmarkers per kleurcombinatie mag in een object met colour null).
+- Voor "Bisque" producten is brand "Bisque".
+
+Lijst:
+${text}`);
+
+// ---------- Step 2: find products ----------
+const wordRe = (w) => new RegExp(`(^|[^a-z0-9])${w.toLowerCase().replace(/[^a-z0-9]/g, "").replace(/s$/, "")}s?([^a-z0-9]|$)`, "i");
+
+async function candidates(spec) {
+  const cat = await getCatalog();
+  const res = (spec.words || []).map(wordRe);
+  const brand = spec.brand?.toLowerCase();
+  const byWord = cat.filter((p) => res.some((re) => re.test(p.title) || re.test(p.productType || "")));
+  let c = brand ? byWord.filter((p) => p.title.toLowerCase().includes(brand) || (p.vendor || "").toLowerCase().includes(brand)) : byWord;
+  if (!c.length) c = byWord; // brand filter too strict, fall back
+  return c.slice(0, 80);
+}
+
+async function pickProducts(spec, cands) {
+  if (!cands.length) return [];
+  const list = cands.map((p, i) => `${i} | ${p.title} | ${p.vendor} | ${p.productType}`).join("\n");
+  const idx = await claude(
+`Een winkelmedewerker vroeg: "${spec.line}" (bedoeld: ${spec.what || spec.line}${spec.brand ? `, merk: ${spec.brand}` : ""}).
+Welke van deze producten uit onze webshop zijn precies wat gevraagd is? Wees streng: tees zijn golftees (geen t-shirts), een handdoek is geen kledingstuk, een merkregel moet bij dat merk horen. Staan alle kleuren in aparte producten, neem dan alle kleuren mee tenzij een kleur gevraagd is.
+Antwoord met alleen een JSON array van nummers, [] als niets past.
+
+${list}`, 1000);
+  return idx.map((i) => cands[i]).filter(Boolean);
+}
+
+const VARIANTS = `query($ids:[ID!]!){ nodes(ids:$ids){ ... on Product { id title vendor
   variants(first:100){ nodes{ id title sku price selectedOptions{name value}
     inventoryItem{ id inventoryLevels(first:10){ nodes{ location{ id } quantities(names:["available"]){ quantity } } } } } } } } }`;
 
 const avail = (variant, locId) =>
   variant.inventoryItem.inventoryLevels.nodes.find((l) => l.location.id === locId)?.quantities?.[0]?.quantity ?? 0;
 
-async function findRows(spec) {
-  const d = await shopify(SEARCH, { q: spec.search });
+async function findRows(spec, products) {
+  if (!products.length) return [];
+  const d = await shopify(VARIANTS, { ids: products.map((p) => p.id) });
   const rows = [];
-  for (const p of d.products.nodes) {
+  for (const p of d.nodes.filter(Boolean)) {
     for (const v of p.variants.nodes) {
       const opts = v.selectedOptions.map((o) => o.value.toLowerCase());
-      if (spec.colour && !opts.some((o) => o.includes(spec.colour.toLowerCase()))) continue;
+      if (spec.colour && !(p.title.toLowerCase().includes(spec.colour.toLowerCase()) || opts.some((o) => o.includes(spec.colour.toLowerCase())))) continue;
       if (spec.size && !opts.some((o) => o === spec.size.toLowerCase())) continue;
       if (spec.maxPrice && Number(v.price) > spec.maxPrice) continue;
       rows.push({
@@ -118,29 +164,38 @@ async function findRows(spec) {
 app.get("/", (req, res) => res.send(page(`<h2>Winkelaanvulling: Amstelveen naar Store Amsterdam</h2>
 <form method="post" action="/propose">
 <p>Plak de lijst van het personeel:</p><textarea name="list" required></textarea>
-<p>Standaard aantal per variant: <input type="number" name="qty" value="2" min="1"></p>
+<p>Standaard aantal: <input type="number" name="pct" value="50" min="1" max="100"> % van de voorraad in Amstelveen (naar boven afgerond)</p>
 <button>Maak voorstel</button></form>`)));
 
-// Step 2: show proposal for approval
+// Step 2b: show proposal for approval
 app.post("/propose", async (req, res) => {
   try {
-    const qty = Math.max(1, parseInt(req.body.qty) || 1);
+    const pct = Math.min(100, Math.max(1, parseInt(req.body.pct) || 50));
     const specs = await parseList(req.body.list);
-    let html = `<h2>Voorstel</h2><form method="post" action="/create">`;
+    const results = await Promise.all(specs.map(async (s) => {
+      if (s.inShopify === false) return { s, skip: true };
+      const cands = await candidates(s);
+      const picked = await pickProducts(s, cands);
+      const rows = await findRows(s, picked);
+      return { s, rows, nCands: cands.length, nProducts: picked.length };
+    }));
+    let html = `<h2>Voorstel</h2><p class="muted">Aanvullen met ${pct}% van de voorraad in Amstelveen. Aantallen zijn aan te passen.</p><form method="post" action="/create">`;
     let n = 0;
-    for (const s of specs) {
+    for (const { s, rows, skip, nCands, nProducts } of results) {
       html += `<h3>${esc(s.line)}</h3>`;
-      if (s.inShopify === false) { html += `<div class="warn">Geen Shopify-product, niet via een transfer. Apart regelen.</div>`; continue; }
-      const rows = await findRows(s);
-      if (!rows.length) { html += `<div class="warn">Geen match gevonden (zoekterm: ${esc(s.search)}). Controleer handmatig.</div>`; continue; }
+      if (skip) { html += `<div class="warn">Geen Shopify-product, niet via een transfer. Apart regelen.</div>`; continue; }
+      if (!rows.length) { html += `<div class="warn">Geen match gevonden (${nCands} kandidaten bekeken, gezocht naar: ${esc((s.words || []).join(", "))}${s.brand ? ", merk " + esc(s.brand) : ""}). Controleer handmatig.</div>`; continue; }
       if (s.optional) html += `<div class="warn">Voorwaardelijk. Controleer of je dit wilt.</div>`;
-      html += `<table><tr><th></th><th>Product</th><th>Variant</th><th>Amstelveen</th><th>Winkel</th><th>Aantal</th></tr>`;
+      html += `<p class="muted">${nProducts} producten, ${rows.length} varianten</p><table><tr><th></th><th>Product</th><th>Variant</th><th>Amstelveen</th><th>Winkel</th><th>Aantal</th></tr>`;
       for (const r of rows) {
-        const ok = r.origin > 0 && !s.optional;
-        html += `<tr><td><input type="checkbox" name="sel" value="${n}" ${ok ? "checked" : ""} ${r.origin > 0 ? "" : "disabled"}></td>
-<td>${esc(r.product)}</td><td>${esc(r.variant)}</td><td>${r.origin}</td><td>${r.dest}</td>
-<td><input type="number" name="qty_${n}" value="${Math.min(qty, Math.max(r.origin, 1))}" min="1" max="${r.origin}">
-<input type="hidden" name="item_${n}" value="${esc(r.inventoryItemId)}"><input type="hidden" name="label_${n}" value="${esc(r.product + " " + r.variant)}"></td></tr>`;
+        const stock = r.origin > 0;
+        const q = Math.max(1, Math.ceil((r.origin * pct) / 100));
+        html += `<tr><td><input type="checkbox" name="sel" value="${n}" ${stock && !s.optional ? "checked" : ""} ${stock ? "" : "disabled"}></td>
+<td>${esc(r.product)}</td><td>${esc(r.variant)}</td><td>${r.origin}</td><td>${r.dest}</td><td>`;
+        if (stock) html += `<input type="number" name="qty_${n}" value="${q}" min="1" max="${r.origin}">
+<input type="hidden" name="item_${n}" value="${esc(r.inventoryItemId)}">`;
+        else html += `<span class="muted">geen voorraad</span>`;
+        html += `</td></tr>`;
         n++;
       }
       html += `</table>`;
