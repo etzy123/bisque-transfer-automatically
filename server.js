@@ -100,7 +100,7 @@ async function getCatalog() {
 const parseList = (text) => claude(
 `Zet deze aanvullijst voor een golfwinkel (Bisque Golf, Amsterdam) om naar JSON. Antwoord met alleen een JSON array.
 Per product of productgroep een object:
-{"line": originele regel, "words": ["woorden waarvan er minstens een als los woord in de productnaam moet staan, incl. enkelvoud en meervoud, Engels"], "brand": "merk dat in de productnaam of merknaam moet staan, of null", "colour": "specifieke kleur of null (null = alle kleuren)", "size": "specifieke maat of null (null = alle maten)", "maxPrice": getal of null, "optional": true bij voorwaardelijke regels ("if we have", "if possible"), "inShopify": false bij niet-verkoopproducten (stickers, tape, verpakkingsmateriaal), "what": "korte omschrijving van wat precies bedoeld wordt"}
+{"line": originele regel, "words": ["woorden of korte woordcombinaties waarvan er minstens een in de productnaam moet staan, Engels, met ruime synoniemen en schrijfwijzen (bijv. voor regenjassen: rain jacket, waterproof jacket, rain shell, rain)"], "brand": "merk dat in de productnaam of merknaam moet staan, of null", "colour": "specifieke kleur of null (null = alle kleuren)", "size": "specifieke maat of null (null = alle maten)", "maxPrice": getal of null, "optional": true bij voorwaardelijke of vage regels ("if we have", "if possible", "we need some more golf bags" zonder concreet product), "inShopify": false bij niet-verkoopproducten (stickers, tape, verpakkingsmateriaal), "what": "korte omschrijving van wat precies bedoeld wordt"}
 Regels:
 - "tees" zijn golftees (de pinnetjes), geen t-shirts. "divots" zijn pitchmarkeerders/divot tools. "shield divot" is een divot tool met schild-logo.
 - Noemt een regel meerdere merken, kleuren-combinaties of productsoorten, maak dan meerdere objecten (bijv. Eastside en Manors polos apart, ballmarkers per kleurcombinatie mag in een object met colour null).
@@ -110,13 +110,19 @@ Lijst:
 ${text}`);
 
 // ---------- Step 2: find products ----------
-const wordRe = (w) => new RegExp(`(^|[^a-z0-9])${w.toLowerCase().replace(/[^a-z0-9]/g, "").replace(/s$/, "")}s?([^a-z0-9]|$)`, "i");
+const wordRe = (w) => {
+  const toks = w.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  if (!toks.length) return /$^/;
+  toks[toks.length - 1] = toks[toks.length - 1].replace(/s$/, "") || toks[toks.length - 1];
+  return new RegExp(`(^|[^a-z0-9])${toks.join("[^a-z0-9]*")}s?([^a-z0-9]|$)`, "i");
+};
+const hit = (re, t) => re.test(t) || re.test(t.replace(/-/g, ""));
 
 async function candidates(spec) {
   const cat = await getCatalog();
   const res = (spec.words || []).map(wordRe);
   const brand = spec.brand?.toLowerCase();
-  const byWord = cat.filter((p) => res.some((re) => re.test(p.title) || re.test(p.productType || "")));
+  const byWord = cat.filter((p) => res.some((re) => hit(re, p.title) || hit(re, p.productType || "")));
   let c = brand ? byWord.filter((p) => p.title.toLowerCase().includes(brand) || (p.vendor || "").toLowerCase().includes(brand)) : byWord;
   if (!c.length) c = byWord; // brand filter too strict, fall back
   return c.slice(0, 80);
@@ -136,7 +142,7 @@ ${list}`, 1000);
 
 const VARIANTS = `query($ids:[ID!]!){ nodes(ids:$ids){ ... on Product { id title vendor
   variants(first:100){ nodes{ id title sku price selectedOptions{name value}
-    inventoryItem{ id inventoryLevels(first:10){ nodes{ location{ id } quantities(names:["available"]){ quantity } } } } } } } } }`;
+    inventoryItem{ id tracked inventoryLevels(first:10){ nodes{ location{ id } quantities(names:["available"]){ quantity } } } } } } } } }`;
 
 const avail = (variant, locId) =>
   variant.inventoryItem.inventoryLevels.nodes.find((l) => l.location.id === locId)?.quantities?.[0]?.quantity ?? 0;
@@ -153,7 +159,7 @@ async function findRows(spec, products) {
       if (spec.maxPrice && Number(v.price) > spec.maxPrice) continue;
       rows.push({
         product: p.title, variant: v.title === "Default Title" ? "" : v.title, sku: v.sku,
-        inventoryItemId: v.inventoryItem.id,
+        inventoryItemId: v.inventoryItem.id, tracked: v.inventoryItem.tracked,
         origin: avail(v, ORIGIN_LOCATION_ID), dest: avail(v, DEST_LOCATION_ID),
       });
     }
@@ -165,7 +171,8 @@ app.get("/", (req, res) => res.send(page(`<h2>Winkelaanvulling: Amstelveen naar 
 <form method="post" action="/propose">
 <p>Plak de lijst van het personeel:</p><textarea name="list" required></textarea>
 <p>Standaard aantal: <input type="number" name="pct" value="50" min="1" max="100"> % van de voorraad in Amstelveen (naar boven afgerond)</p>
-<button>Maak voorstel</button></form>`)));
+<button>Maak voorstel</button></form>
+<p style="margin-top:32px"><a href="/import">Of importeer een kant-en-klare lijst met producten en aantallen</a></p>`)));
 
 // Step 2b: show proposal for approval
 app.post("/propose", async (req, res) => {
@@ -181,20 +188,23 @@ app.post("/propose", async (req, res) => {
     }));
     let html = `<h2>Voorstel</h2><p class="muted">Aanvullen met ${pct}% van de voorraad in Amstelveen. Aantallen zijn aan te passen.</p><form method="post" action="/create">`;
     let n = 0;
-    for (const { s, rows, skip, nCands, nProducts } of results) {
+    const seen = new Set();
+    for (const { s, rows: allRows, skip, nCands, nProducts } of results) {
+      const rows = skip ? [] : allRows.filter((r) => { if (seen.has(r.inventoryItemId)) return false; seen.add(r.inventoryItemId); return true; });
       html += `<h3>${esc(s.line)}</h3>`;
       if (skip) { html += `<div class="warn">Geen Shopify-product, niet via een transfer. Apart regelen.</div>`; continue; }
+      if (!rows.length && allRows.length) { html += `<div class="warn">Alle varianten van deze regel staan al bij een eerdere regel.</div>`; continue; }
       if (!rows.length) { html += `<div class="warn">Geen match gevonden (${nCands} kandidaten bekeken, gezocht naar: ${esc((s.words || []).join(", "))}${s.brand ? ", merk " + esc(s.brand) : ""}). Controleer handmatig.</div>`; continue; }
       if (s.optional) html += `<div class="warn">Voorwaardelijk. Controleer of je dit wilt.</div>`;
       html += `<p class="muted">${nProducts} producten, ${rows.length} varianten</p><table><tr><th></th><th>Product</th><th>Variant</th><th>Amstelveen</th><th>Winkel</th><th>Aantal</th></tr>`;
       for (const r of rows) {
-        const stock = r.origin > 0;
+        const stock = r.origin > 0 && r.tracked;
         const q = Math.max(1, Math.ceil((r.origin * pct) / 100));
         html += `<tr><td><input type="checkbox" name="sel" value="${n}" ${stock && !s.optional ? "checked" : ""} ${stock ? "" : "disabled"}></td>
 <td>${esc(r.product)}</td><td>${esc(r.variant)}</td><td>${r.origin}</td><td>${r.dest}</td><td>`;
         if (stock) html += `<input type="number" name="qty_${n}" value="${q}" min="1" max="${r.origin}">
 <input type="hidden" name="item_${n}" value="${esc(r.inventoryItemId)}">`;
-        else html += `<span class="muted">geen voorraad</span>`;
+        else html += `<span class="muted">${r.tracked ? "geen voorraad" : "voorraad niet bijgehouden"}</span>`;
         html += `</td></tr>`;
         n++;
       }
@@ -205,6 +215,61 @@ app.post("/propose", async (req, res) => {
   } catch (e) { res.status(500).send(page(`<h2>Fout</h2><pre>${esc(e.message)}</pre><a href="/">Terug</a>`)); }
 });
 
+
+// ---------- Import: lines "Product | Variant | Aantal | Voorraad Amstelveen (optioneel, voor dubbele namen)" ----------
+const norm = (x) => String(x ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+
+app.get("/import", (req, res) => res.send(page(`<h2>Importeer lijst met aantallen</h2>
+<p class="muted">Eén regel per variant: Product | Variant | Aantal | Voorraad Amstelveen (optioneel). Laat de variant leeg bij producten zonder varianten.</p>
+<form method="post" action="/import"><textarea name="lines" required></textarea><br><button>Toon voorstel</button></form>
+<p><a href="/">Terug</a></p>`)));
+
+app.post("/import", async (req, res) => {
+  try {
+    const lines = String(req.body.lines).split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+      .map((l) => { const [title, variant = "", qty = "1", stock = ""] = l.split("|").map((x) => x.trim()); return { raw: l, title, variant, qty: parseInt(qty) || 1, stock: stock === "" ? null : parseInt(stock) }; });
+    const cat = await getCatalog();
+    const byTitle = new Map();
+    for (const p of cat) { const k = norm(p.title); (byTitle.get(k) ?? byTitle.set(k, []).get(k)).push(p); }
+    const ids = [...new Set(lines.flatMap((l) => (byTitle.get(norm(l.title)) ?? []).map((p) => p.id)))];
+    const prods = new Map();
+    for (let i = 0; i < ids.length; i += 40) {
+      const d = await shopify(VARIANTS, { ids: ids.slice(i, i + 40) });
+      for (const p of d.nodes.filter(Boolean)) prods.set(p.id, p);
+    }
+    const seen = new Set();
+    const ok = [], bad = [];
+    for (const l of lines) {
+      const options = [];
+      for (const cp of byTitle.get(norm(l.title)) ?? []) {
+        const p = prods.get(cp.id);
+        for (const v of p?.variants.nodes ?? []) {
+          const vOk = l.variant ? norm(v.title) === norm(l.variant) : (v.title === "Default Title" || p.variants.nodes.length === 1);
+          if (vOk) options.push({ p, v, origin: avail(v, ORIGIN_LOCATION_ID) });
+        }
+      }
+      if (!options.length) { bad.push(`${l.raw}: product of variant niet gevonden`); continue; }
+      const pick = options.find((o) => l.stock !== null && o.origin === l.stock) ?? options[0];
+      if (seen.has(pick.v.inventoryItem.id)) continue;
+      seen.add(pick.v.inventoryItem.id);
+      ok.push({ l, ...pick, tracked: pick.v.inventoryItem.tracked, dest: avail(pick.v, DEST_LOCATION_ID), ambiguous: options.length > 1 });
+    }
+    let html = `<h2>Voorstel uit import</h2><p class="muted">${ok.length} regels gevonden. Controleer aantallen en vink af wat niet mee moet.</p>`;
+    if (bad.length) html += `<div class="warn"><b>Niet gevonden:</b><br>${bad.map(esc).join("<br>")}</div>`;
+    html += `<form method="post" action="/create"><table><tr><th></th><th>Product</th><th>Variant</th><th>Amstelveen</th><th>Winkel</th><th>Aantal</th></tr>`;
+    ok.forEach((r, n) => {
+      const stock = r.origin > 0 && r.tracked;
+      const q = Math.max(1, Math.min(r.l.qty, r.origin));
+      html += `<tr><td><input type="checkbox" name="sel" value="${n}" ${stock ? "checked" : "disabled"}></td><td>${esc(r.p.title)}</td><td>${esc(r.v.title === "Default Title" ? "" : r.v.title)}</td><td>${r.origin}</td><td>${r.dest}</td><td>`;
+      html += stock ? `<input type="number" name="qty_${n}" value="${q}" min="1" max="${r.origin}"><input type="hidden" name="item_${n}" value="${esc(r.v.inventoryItem.id)}">${q < r.l.qty ? ' <span class="muted">verlaagd</span>' : ""}`
+        : `<span class="muted">${r.tracked ? "geen voorraad" : "voorraad niet bijgehouden"}</span>`;
+      html += `</td></tr>`;
+    });
+    html += `</table><button>Maak transfer aan (concept)</button></form>`;
+    res.send(page(html));
+  } catch (e) { res.status(500).send(page(`<h2>Fout</h2><pre>${esc(e.message)}</pre><a href="/import">Terug</a>`)); }
+});
+
 // Step 3: create the draft transfer
 const CREATE = `mutation($input:InventoryTransferCreateInput!){
   inventoryTransferCreate(input:$input) @@IDEMP@@ { inventoryTransfer{ id name status } userErrors{ field message } } }`;
@@ -212,8 +277,12 @@ const CREATE = `mutation($input:InventoryTransferCreateInput!){
 app.post("/create", async (req, res) => {
   try {
     const sel = [].concat(req.body.sel || []);
-    const lineItems = sel.map((i) => ({ inventoryItemId: req.body[`item_${i}`], quantity: parseInt(req.body[`qty_${i}`]) }))
-      .filter((l) => l.quantity > 0);
+    const byItem = new Map();
+    for (const i of sel) {
+      const id = req.body[`item_${i}`], quantity = parseInt(req.body[`qty_${i}`]);
+      if (id && quantity > 0 && !byItem.has(id)) byItem.set(id, { inventoryItemId: id, quantity });
+    }
+    const lineItems = [...byItem.values()];
     if (!lineItems.length) return res.send(page(`<p>Niets geselecteerd.</p><a href="/">Terug</a>`));
     const input = { originLocationId: ORIGIN_LOCATION_ID, destinationLocationId: DEST_LOCATION_ID, lineItems,
       note: "Winkelaanvulling via transfer-tool", referenceName: `Aanvulling ${new Date().toISOString().slice(0, 10)}` };
@@ -225,7 +294,7 @@ app.post("/create", async (req, res) => {
     const id = t.id.split("/").pop();
     res.send(page(`<h2>Transfer aangemaakt: ${esc(t.name)} (${esc(t.status)})</h2><p>${lineItems.length} regels.</p>
 <p><a href="https://${esc(SHOPIFY_SHOP)}/admin/inventory_transfers/${id}">Open in Shopify</a></p><a href="/">Nieuwe lijst</a>`));
-  } catch (e) { res.status(500).send(page(`<h2>Fout</h2><pre>${esc(e.message)}</pre><a href="/">Terug</a>`)); }
+  } catch (e) { res.status(500).send(page(`<h2>Fout</h2><pre>${esc(e.message)}</pre><a href="javascript:history.back()">Terug naar het voorstel (selectie blijft staan)</a>`)); }
 });
 
 app.listen(PORT, () => console.log(`Listening on ${PORT}`));
